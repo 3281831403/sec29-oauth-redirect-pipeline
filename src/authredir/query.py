@@ -1,28 +1,52 @@
 """Question checking and hit assembly.
 
-A question names one site, a floor on the risk and a take.  The check is strict:
-exactly the three keys, a site shaped like a dotted name, a floor inside the
-scale and a take inside the documented window.  A refused question is not a
-request and moves nothing.
+A question names one site, a floor on the risk and a take.  The check is
+strict: exactly the three keys, a site matching the frozen lower-case dotted
+name grammar, a floor inside the scale and a take inside the documented
+window, with booleans rejected even though they are ints in Python.  A refused question is not a request: the pipeline never
+calls :func:`run`, so it moves no counter, no budget unit and no cache state.
 
-Assembly walks the site bucket, already loudest first, and stops at the first
-redirect under the floor or once the take is filled."""
+Assembly reads the site bucket already ordered loudest first.  The floor
+cutoff is a precomputed prefix length, so the answer is the first ``take``
+records of that prefix in the checklist order.  Every answer is handed out as
+fresh dicts; the cache keeps its own canonical lists.
+"""
 
 from __future__ import annotations
 
 import re
 
 from . import Budget
-
-SCORE_MAX = 100
-TAKE_MAX = 32
+from .ingest import FLOOR_MAX, TAKE_MAX
 
 _SITE = re.compile(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$")
+_SPEC_KEYS = frozenset(("site", "min_risk", "take"))
+
 
 def check(spec):
-    """Return ``(ok, reason)`` for a question."""
+    """Return ``(ok, reason)`` for a question without touching any store."""
     if not isinstance(spec, dict):
         return False, "bad_shape"
+    if frozenset(spec.keys()) != _SPEC_KEYS:
+        return False, "bad_keys"
+    site = spec["site"]
+    if not isinstance(site, str):
+        return False, "bad_site"
+    # The site grammar is the frozen lower-case dotted-name shape; the intake
+    # folds redirect hosts, while questions in the contract already name the
+    # folded bucket (the assembly still folds defensively).
+    if _SITE.fullmatch(site) is None:
+        return False, "bad_site"
+    floor = spec["min_risk"]
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_min_risk"
+    if not 0 <= floor <= FLOOR_MAX:
+        return False, "bad_min_risk"
+    take = spec["take"]
+    if isinstance(take, bool) or not isinstance(take, int):
+        return False, "bad_take"
+    if not 1 <= take <= TAKE_MAX:
+        return False, "bad_take"
     return True, ""
 
 
@@ -35,31 +59,39 @@ def _hit(record):
             "risk": record["risk"]}
 
 
+def _copy_hits(hits):
+    """Fresh list with fresh hit dicts; caller edits cannot reach the store."""
+    return [dict(hit) for hit in hits]
+
+
 def run(index, cache, spec, budget=None):
-    """Assemble the hit list for an already checked question."""
+    """Assemble the hit list for an already checked question.
+
+    Budget charges one unit per answered question plus one unit per hit
+    assembled, which is the real item touch for the prefix slice.  Cache hits
+    serve the resident canonical list and charge nothing: a repeated
+    question costs only the lookup and returns identical entries.
+    """
     budget = budget if budget is not None else Budget()
-    site = str(spec.get("site", "")).lower() if isinstance(spec, dict) else ""
-    floor = spec.get("min_risk", 0) if isinstance(spec, dict) else 0
-    take = spec.get("take", 0) if isinstance(spec, dict) else 0
-    if isinstance(floor, bool) or not isinstance(floor, int):
-        floor = 0
-    if isinstance(take, bool) or not isinstance(take, int):
-        take = 1
-    key = (site, take)
+    site = spec["site"].lower()
+    floor = spec["min_risk"]
+    take = spec["take"]
+    key = (site, floor, take)
+
     cached = cache.fetch(key)
     if cached is not None:
-        return cached
-    budget.spend(1)
-    hits = []
+        return _copy_hits(cached)
+
+    ordered = index["postings"].get(site)
+    if not ordered:
+        cache.store(key, [])
+        budget.spend(1)
+        return []
+
+    prefix_len = index["cuts"][site][floor]
+    width = min(take, prefix_len)
     by_id = index["records_by_id"]
-    for rid in index["postings"].get(site, ()):
-        budget.spend(1)
-        record = by_id[rid]
-        if record["risk"] < floor:
-            continue
-        hits.append(_hit(record))
-        budget.spend(1)
-    hits.sort(key=lambda item: item["id"])
-    del hits[take:]
+    hits = [_hit(by_id[rid]) for rid in ordered[:width]]
     cache.store(key, hits)
-    return hits
+    budget.spend(1 + len(hits))
+    return _copy_hits(hits)
